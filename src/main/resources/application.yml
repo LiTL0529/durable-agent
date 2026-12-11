@@ -1,0 +1,58 @@
+server:
+  port: ${PORT:8081}
+  shutdown: graceful
+
+spring:
+  application:
+    name: durable-agent
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    # file mode + AUTO_SERVER lets several local JVMs share one database for the multi-node demo
+    url: jdbc:h2:file:./data/durable-agent;MODE=MySQL;AUTO_SERVER=TRUE;AUTO_RECONNECT=TRUE
+    username: sa
+    password: ""
+    hikari:
+      maximum-pool-size: 20
+  sql:
+    init:
+      mode: always
+      platform: h2
+  mvc:
+    async:
+      request-timeout: -1
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  metrics:
+    tags:
+      application: durable-agent
+
+durable:
+  worker:
+    enabled: true
+    id: ${WORKER_ID:}
+    max-concurrent-runs: 200
+    poll-interval: 200ms
+    lease-ttl: 10s
+    heartbeat-interval: 3s
+    inline-sleep-threshold: 1s
+  outbox:
+    enabled: true
+    poll-interval: 1s
+
+agent:
+  data-dir: ./data
+  llm:
+    provider: ${AGENT_LLM_PROVIDER:scripted}   # scripted | openai
+    latency: 1500ms                             # think time of the scripted model
+    base-url: ${AGENT_LLM_BASE_URL:http://localhost:8080/v1}   # e.g. RelayGate
+    api-key: ${AGENT_LLM_API_KEY:sk-relaygate-demo}
+    model: ${AGENT_LLM_MODEL:deepseek-chat}
+  tools:
+    latency: 800ms
+    allow-internet: false

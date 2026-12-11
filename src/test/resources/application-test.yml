@@ -1,0 +1,15 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:durable-test;MODE=MySQL;DB_CLOSE_DELAY=-1
+durable:
+  worker:
+    enabled: false
+  outbox:
+    poll-interval: 100ms
+agent:
+  data-dir: target/test-data
+  llm:
+    provider: scripted
+    latency: 50ms
+  tools:
+    latency: 20ms

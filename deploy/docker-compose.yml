@@ -1,0 +1,76 @@
+# Three worker nodes sharing one MySQL, behind nginx.
+#   cd deploy && docker compose up -d --build
+#   UI / API   http://localhost:8080        (load-balanced over node-1..3)
+#   one node   http://localhost:8081 / 8082 / 8083
+#   Grafana    http://localhost:3000        (admin / admin) -> dashboard "Durable Agent"
+#   chaos      ../scripts/chaos.sh
+name: durable-agent
+
+x-node: &node
+  build: { context: .. }
+  restart: "no"
+  environment: &node-env
+    SPRING_PROFILES_ACTIVE: mysql
+    MYSQL_HOST: mysql
+    PORT: 8081
+    AGENT_LLM_PROVIDER: scripted
+    # To drive a real model through RelayGate (or any OpenAI-compatible endpoint):
+    # AGENT_LLM_PROVIDER: openai
+    # AGENT_LLM_BASE_URL: http://host.docker.internal:8080/v1
+    # AGENT_LLM_API_KEY: sk-relaygate-demo
+    # AGENT_LLM_MODEL: deepseek-chat
+  depends_on:
+    mysql: { condition: service_healthy }
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: durable_agent
+      MYSQL_USER: durable
+      MYSQL_PASSWORD: durable
+    ports:
+      - "3307:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot"]
+      interval: 5s
+      retries: 30
+
+  node-1:
+    <<: *node
+    environment: { <<: *node-env, WORKER_ID: node-1 }
+    ports: [ "8081:8081" ]
+  node-2:
+    <<: *node
+    environment: { <<: *node-env, WORKER_ID: node-2 }
+    ports: [ "8082:8081" ]
+  node-3:
+    <<: *node
+    environment: { <<: *node-env, WORKER_ID: node-3 }
+    ports: [ "8083:8081" ]
+
+  nginx:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports: [ "8080:80" ]
+    depends_on: [ node-1, node-2, node-3 ]
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: [ "9090:9090" ]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: [ "3000:3000" ]
+    depends_on: [ prometheus ]

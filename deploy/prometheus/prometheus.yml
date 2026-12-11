@@ -1,0 +1,7 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: durable-agent
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: [ "node-1:8081", "node-2:8081", "node-3:8081" ]

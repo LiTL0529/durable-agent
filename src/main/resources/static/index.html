@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Durable Agent Runtime</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --ink: #1d2330; --muted: #6b7385; --line: #e3e6ec;
+    --accent: #2f6fde; --ok: #1f8a4c; --warn: #b7791f; --bad: #c2382f;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--ink); background: var(--bg); }
+  header { padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--line); display: flex; gap: 24px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; }
+  header .meta { color: var(--muted); font-size: 13px; }
+  main { display: grid; grid-template-columns: minmax(380px, 1fr) minmax(420px, 1.3fr); gap: 16px; padding: 16px 24px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; min-width: 0; }
+  h2 { font-size: 14px; margin: 0 0 10px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+  input, textarea { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+  textarea { min-height: 56px; resize: vertical; }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.ok { background: var(--ok); border-color: var(--ok); color: #fff; }
+  button.bad { color: var(--bad); }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; }
+  tr.run { cursor: pointer; }
+  tr.run:hover, tr.run.sel { background: #eef3fd; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: #eef0f4; }
+  .RUNNING { background: #e3edfd; color: var(--accent); }
+  .WAITING { background: #fdf3e1; color: var(--warn); }
+  .COMPLETED { background: #e2f4ea; color: var(--ok); }
+  .FAILED, .CANCELLED { background: #fbe7e5; color: var(--bad); }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .timeline { max-height: 56vh; overflow: auto; border-top: 1px solid var(--line); margin-top: 10px; }
+  .ev { display: grid; grid-template-columns: 34px 150px 1fr; gap: 8px; padding: 5px 2px; border-bottom: 1px dashed var(--line); font-size: 12.5px; }
+  .ev .who { font-size: 11px; padding: 0 6px; border-radius: 4px; display: inline-block; }
+  .ev .payload { color: var(--muted); white-space: pre-wrap; word-break: break-all; max-height: 4.6em; overflow: hidden; }
+  .approval { background: #fdf3e1; border: 1px solid #f0d9a8; border-radius: 6px; padding: 10px; margin-top: 10px; }
+  pre.out { white-space: pre-wrap; background: #f3f5f8; padding: 8px; border-radius: 6px; font-size: 12.5px; max-height: 160px; overflow: auto; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Durable Agent Runtime</h1>
+  <span class="meta" id="node">node: -</span>
+  <span class="meta" id="stats">-</span>
+</header>
+<main>
+  <div>
+    <section>
+      <h2>新建调研任务</h2>
+      <label for="task">任务</label>
+      <textarea id="task">调研：长时间运行的 AI Agent 如何做到崩溃恢复，需要哪些关键机制</textarea>
+      <label for="email">完成后发邮件给（可选，需要人工审批）</label>
+      <input id="email" value="lead@example.com">
+      <div class="row">
+        <button class="primary" id="start">启动 Agent</button>
+        <button id="bench">启动 20 个 bench 任务</button>
+      </div>
+    </section>
+    <section style="margin-top:16px">
+      <h2>运行列表</h2>
+      <table>
+        <thead><tr><th>ID</th><th>类型</th><th>状态</th><th>当前节点</th><th>执行次数</th><th>更新</th></tr></thead>
+        <tbody id="runs"></tbody>
+      </table>
+    </section>
+  </div>
+  <section id="detail">
+    <h2>运行详情</h2>
+    <div class="muted">点击左侧的一条运行查看时间线。演示：在 Agent 运行过程中 kill 掉它所在的节点，观察另一个节点接管并从断点继续。</div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const palette = ['#dbe7fd', '#e2f4ea', '#fde8d8', '#efe3fb', '#fdf3c4', '#dff3f6'];
+const workerColor = {};
+function colorOf(w) {
+  if (!w) return '#eef0f4';
+  if (!(w in workerColor)) workerColor[w] = palette[Object.keys(workerColor).length % palette.length];
+  return workerColor[w];
+}
+const short = (id) => id ? id.slice(0, 8) : '';
+const time = (ms) => ms ? new Date(ms).toLocaleTimeString() : '';
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c])); }
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {headers: {'Content-Type': 'application/json'}, ...opts});
+  if (!res.ok) throw new Error(await res.text());
+  return res.status === 204 ? null : res.json();
+}
+
+let selected = null, source = null;
+
+async function refresh() {
+  try {
+    const [cluster, stats, runs] = await Promise.all([api('/api/cluster'), api('/api/stats'), api('/api/runs?limit=30')]);
+    $('node').textContent = 'node: ' + cluster.thisNode;
+    const s = stats.runsByStatus;
+    $('stats').textContent = `running ${s.RUNNING} · waiting ${s.WAITING} · completed ${s.COMPLETED} · failed ${s.FAILED} · ${stats.stepsPerSecond} steps/s · recoveries ${stats.recoveries}`;
+    $('runs').innerHTML = runs.map(r => `
+      <tr class="run ${r.id === selected ? 'sel' : ''}" data-id="${r.id}">
+        <td class="mono">${short(r.id)}</td><td>${esc(r.type)}</td>
+        <td><span class="badge ${r.status}">${r.status}</span></td>
+        <td class="mono">${r.leaseOwner ? `<span class="who" style="background:${colorOf(r.leaseOwner)};padding:0 6px;border-radius:4px">${esc(r.leaseOwner)}</span>` : '<span class="muted">-</span>'}</td>
+        <td>${r.executions}</td><td class="muted">${time(r.updatedAt)}</td>
+      </tr>`).join('');
+    document.querySelectorAll('tr.run').forEach(tr => tr.onclick = () => select(tr.dataset.id));
+  } catch (e) { console.warn(e); }
+}
+
+function select(id) {
+  selected = id;
+  if (source) source.close();
+  $('detail').innerHTML = `
+    <h2>运行 <span class="mono">${id}</span></h2>
+    <div id="summary" class="muted">loading...</div>
+    <div id="approval"></div>
+    <div class="timeline" id="timeline"></div>`;
+  source = new EventSource(`/api/runs/${id}/stream`);
+  source.addEventListener('event', (m) => appendEvent(JSON.parse(m.data)));
+  source.addEventListener('run', (m) => renderRun(JSON.parse(m.data)));
+  source.onerror = () => {};   // the browser reconnects and resumes from Last-Event-ID by itself
+  refresh();
+}
+
+function appendEvent(e) {
+  const tl = $('timeline');
+  if (!tl) return;
+  const div = document.createElement('div');
+  div.className = 'ev';
+  const label = e.type + (e.name ? ' · ' + e.name : '');
+  div.innerHTML = `
+    <span class="muted mono">${e.seq ?? ''}</span>
+    <span><b style="font-weight:500">${esc(label)}</b><br>
+      <span class="who mono" style="background:${colorOf(e.workerId)}">${esc(e.workerId || 'api')}</span>
+      <span class="muted">${time(e.createdAt)}</span></span>
+    <span class="payload mono">${esc(e.payload)}</span>`;
+  tl.appendChild(div);
+  tl.scrollTop = tl.scrollHeight;
+}
+
+function renderRun(r) {
+  const out = r.output ? (r.output.answer ?? JSON.stringify(r.output, null, 2)) : '';
+  $('summary').innerHTML = `
+    <div class="row" style="margin-top:0">
+      <span class="badge ${r.status}">${r.status}</span>
+      <span class="muted">type ${esc(r.type)} · executions ${r.executions} · lease v${r.leaseVersion}</span>
+      ${['COMPLETED', 'FAILED', 'CANCELLED'].includes(r.status) ? '' : '<button class="bad" id="cancel">取消</button>'}
+    </div>
+    ${out ? `<pre class="out">${esc(out)}</pre>` : ''}
+    ${r.error ? `<pre class="out" style="color:var(--bad)">${esc(r.error)}</pre>` : ''}`;
+  const c = $('cancel');
+  if (c) c.onclick = () => api(`/api/runs/${r.id}/cancel`, {method: 'POST'});
+  const box = $('approval');
+  if (r.status === 'WAITING' && r.waitingSignal && r.waitingSignal.startsWith('approval:')) {
+    box.innerHTML = `<div class="approval">Agent 请求执行一个需要审批的操作（<span class="mono">${esc(r.waitingSignal)}</span>），详情见时间线最后一条 LOG。
+      <div class="row"><input id="comment" placeholder="备注（可选）" style="flex:1">
+      <button class="ok" id="approve">批准</button><button class="bad" id="reject">拒绝</button></div></div>`;
+    const send = (approved) => api(`/api/runs/${r.id}/signals/${encodeURIComponent(r.waitingSignal)}`,
+        {method: 'POST', body: JSON.stringify({approved, comment: $('comment').value || null})}).then(() => box.innerHTML = '');
+    $('approve').onclick = () => send(true);
+    $('reject').onclick = () => send(false);
+  } else {
+    box.innerHTML = '';
+  }
+}
+
+$('start').onclick = async () => {
+  const input = {task: $('task').value};
+  if ($('email').value.trim()) input.notifyEmail = $('email').value.trim();
+  const r = await api('/api/runs', {method: 'POST', body: JSON.stringify({type: 'research-agent', input})});
+  select(r.runId);
+};
+$('bench').onclick = async () => {
+  for (let i = 0; i < 20; i++) {
+    await api('/api/runs', {method: 'POST', body: JSON.stringify({type: 'bench', input: {steps: 20, activityMillis: 200}})});
+  }
+  refresh();
+};
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
