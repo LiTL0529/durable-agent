@@ -194,13 +194,11 @@ final class WorkflowExecution implements WorkflowContext {
         for (int attempt = 1; attempt <= retry.maxAttempts(); attempt++) {
             checkpoint();
             long t0 = System.nanoTime();
+            metrics.activityExecuted(name.contains("#") ? name.substring(0, name.indexOf('#')) : name);
+            T value;
             try {
-                metrics.activityExecuted(name.contains("#") ? name.substring(0, name.indexOf('#')) : name);
-                T value = fn.apply(new ActivityContext(run.id(), seq, key, attempt));
-                metrics.activity(System.nanoTime() - t0);
-                record(seq, EventType.ACTIVITY_COMPLETED, name, json.write(value));
-                return ActivityOutcome.ok(value);
-            } catch (Error e) {
+                value = fn.apply(new ActivityContext(run.id(), seq, key, attempt));
+            } catch (LeaseLostException e) {
                 throw e;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -211,7 +209,12 @@ final class WorkflowExecution implements WorkflowContext {
                 if (e instanceof NonRetryableException || attempt == retry.maxAttempts()) break;
                 log.info("run {} activity {} attempt {} failed ({}), retrying", run.id(), name, attempt, lastError);
                 pause(retry.backoff(attempt).toMillis());
+                continue;
             }
+            // The external operation already returned. Only fn.apply belongs inside the retry boundary.
+            metrics.activity(System.nanoTime() - t0);
+            record(seq, EventType.ACTIVITY_COMPLETED, name, json.write(value));
+            return ActivityOutcome.ok(value);
         }
         record(seq, EventType.ACTIVITY_FAILED, name, lastError);
         return ActivityOutcome.failed(lastError);
@@ -301,7 +304,25 @@ final class WorkflowExecution implements WorkflowContext {
         checkpoint();
         // parallel branches append concurrently; serialising them keeps event ids in commit order per run
         synchronized (appendLock) {
-            store.append(lease, seq, type, name, payload);
+            try {
+                store.append(lease, seq, type, name, payload);
+            } catch (LeaseLostException lost) {
+                throw lost;
+            } catch (RuntimeException uncertain) {
+                // A commit acknowledgement can be lost. Continue only on an exact match for this owner.
+                boolean committed;
+                try {
+                    committed = store.hasRecorded(lease, seq, type, name, payload);
+                } catch (RuntimeException lookupFailure) {
+                    uncertain.addSuppressed(lookupFailure);
+                    committed = false;
+                }
+                if (!committed) {
+                    log.warn("run {} step {} append unconfirmed; leaving recovery to the next owner",
+                            run.id(), seq, uncertain);
+                    throw new EngineSignals.LeaseLost("unknown append outcome");
+                }
+            }
         }
         metrics.step(type);
     }

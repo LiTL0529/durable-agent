@@ -159,6 +159,17 @@ public class WorkflowStore {
         }
     }
 
+    boolean hasRecorded(Lease lease, int seq, EventType type, String name, String payload) {
+        return jdbc.query("""
+                SELECT event_type, name, payload, worker_id, lease_version
+                  FROM workflow_event WHERE run_id = ? AND seq = ?""", rs ->
+                rs.next() && type.name().equals(rs.getString(1))
+                        && java.util.Objects.equals(name, rs.getString(2))
+                        && java.util.Objects.equals(payload, rs.getString(3))
+                        && lease.workerId().equals(rs.getString(4)) && lease.version() == rs.getLong(5),
+                lease.runId(), seq);
+    }
+
     /** Atomically takes the oldest pending signal with this name and records it in the history at {@code seq}. */
     public Optional<String> consumeSignal(Lease lease, int seq, String name) {
         return tx.execute(s -> {
