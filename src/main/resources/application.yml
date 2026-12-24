@@ -38,6 +38,8 @@ durable:
     id: ${WORKER_ID:}
     max-concurrent-runs: 200
     poll-interval: 200ms
+    # Opt in on MySQL 8+ to skip locked rows; CAS remains the default.
+    claim-strategy: ${DURABLE_WORKER_CLAIM_STRATEGY:cas}
     lease-ttl: 10s
     heartbeat-interval: 3s
     inline-sleep-threshold: 1s
