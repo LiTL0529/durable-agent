@@ -41,6 +41,7 @@ public class WorkflowWorker implements SmartLifecycle {
     private final Map<String, WorkflowExecution> active = new ConcurrentHashMap<>();
     private final SynchronousQueue<Boolean> nudges = new SynchronousQueue<>();
     private ExecutorService executions;
+    private int nextQueue; // only accessed by the poller
     private Thread poller;
     private Thread heartbeater;
     private volatile boolean running;
@@ -140,9 +141,30 @@ public class WorkflowWorker implements SmartLifecycle {
         }
     }
 
+    private int pollSkipLocked(int limit) {
+        int claimed = 0;
+        while (running && claimed < limit && slots.tryAcquire()) {
+            boolean started = false;
+            try {
+                var lease = store.claimNext(workerId, cfg.leaseTtl().toMillis(), nextQueue, active.keySet(), registry.types());
+                nextQueue = (nextQueue + 1) % 3;
+                if (lease.isEmpty()) break;
+                start(lease.get());
+                started = true;
+                claimed++;
+            } finally {
+                if (!started) slots.release();
+            }
+        }
+        return claimed;
+    }
+
     int pollOnce() {
         int free = slots.availablePermits();
         if (free == 0) return 0;
+        if (cfg.claimStrategy() == DurableProperties.ClaimStrategy.SKIP_LOCKED) {
+            return pollSkipLocked(Math.min(free, 100));
+        }
         List<WorkflowStore.Candidate> candidates = new ArrayList<>(store.candidates(clock.millis(), Math.min(free, 100)));
         // Shuffle so that several workers polling the same backlog mostly try different rows.
         Collections.shuffle(candidates);

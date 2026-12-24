@@ -10,6 +10,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -112,6 +113,48 @@ public class WorkflowStore {
         out.addAll(jdbc.query("SELECT id, lease_version, lease_expires_at FROM workflow_run WHERE status = 'RUNNING' AND lease_expires_at < ? ORDER BY lease_expires_at LIMIT ?",
                 (rs, i) -> new Candidate(rs.getString(1), rs.getLong(2), RunStatus.RUNNING, rs.getLong(3)), now, limit));
         return out;
+    }
+
+    /** Lock and claim one row in one short transaction. Rotate the first queue for each attempt. */
+    public Optional<Lease> claimNext(String workerId, long ttl, int offset, java.util.Set<String> excludeIds,
+                                     java.util.Collection<String> supportedTypes) {
+        return tx.execute(s -> {
+            long now = clock.millis();
+            List<String> excluded = excludeIds.isEmpty()
+                    ? List.of() : excludeIds.stream().sorted().toList();
+            String excludeClause = excluded.isEmpty() ? ""
+                    : " AND id NOT IN (" + String.join(",", Collections.nCopies(excluded.size(), "?")) + ")";
+            List<String> types = supportedTypes.stream().sorted().toList();
+            if (types.isEmpty()) return Optional.empty();
+            String typeClause = " AND workflow_type IN (" + String.join(",", Collections.nCopies(types.size(), "?")) + ")";
+            for (int i = 0; i < 3; i++) {
+                RunStatus state = switch ((offset + i) % 3) {
+                    case 0 -> RunStatus.RUNNABLE;
+                    case 1 -> RunStatus.WAITING;
+                    default -> RunStatus.RUNNING;
+                };
+                String time = switch (state) {
+                    case RUNNABLE -> "queued_at";
+                    case WAITING -> "wake_at";
+                    default -> "lease_expires_at";
+                };
+                String timeClause = switch (state) {
+                    case RUNNABLE -> "";
+                    case WAITING -> " AND wake_at IS NOT NULL AND wake_at <= ?";
+                    default -> " AND lease_expires_at IS NOT NULL AND lease_expires_at < ?";
+                };
+                List<Object> args = new ArrayList<>();
+                args.add(state.name());
+                if (state != RunStatus.RUNNABLE) args.add(now);
+                args.addAll(excluded);
+                args.addAll(types);
+                var rows = jdbc.query("SELECT id, lease_version, " + time + " FROM workflow_run WHERE status=?"
+                        + timeClause + excludeClause + typeClause + " ORDER BY " + time + " LIMIT 1 FOR UPDATE SKIP LOCKED",
+                        (rs, n) -> new Candidate(rs.getString(1), rs.getLong(2), state, rs.getLong(3)), args.toArray());
+                if (!rows.isEmpty()) return tryAcquire(rows.getFirst(), workerId, ttl);
+            }
+            return Optional.empty();
+        });
     }
 
     /**
