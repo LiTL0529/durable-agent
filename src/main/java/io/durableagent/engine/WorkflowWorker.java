@@ -166,6 +166,20 @@ public class WorkflowWorker implements SmartLifecycle {
     }
 
     private void start(Lease lease) {
+        try {
+            submit(lease);
+        } catch (RuntimeException | Error startupFailure) {
+            // No task was accepted. Let another worker claim immediately instead of waiting for the TTL.
+            try {
+                store.releaseUnstarted(lease);
+            } catch (RuntimeException cleanupFailure) {
+                startupFailure.addSuppressed(cleanupFailure);
+            }
+            throw startupFailure;
+        }
+    }
+
+    private void submit(Lease lease) {
         metrics.scheduled(clock.millis() - lease.queuedAt());
         if (lease.recovered()) {
             metrics.recovered();
@@ -176,16 +190,22 @@ public class WorkflowWorker implements SmartLifecycle {
         WorkflowExecution exec = new WorkflowExecution(run, lease, workflow, store.history(run.id()), store, json, metrics,
                 clock, cfg.inlineSleepThreshold().toMillis());
         active.put(run.id(), exec);
-        executions.execute(() -> {
-            try {
-                exec.execute();
-            } catch (Throwable t) {
-                log.warn("execution of {} ended abnormally: {}", run.id(), t.toString());
-            } finally {
-                active.remove(run.id(), exec);
-                slots.release();
-            }
-        });
+        try {
+            executions.execute(() -> {
+                try {
+                    exec.execute();
+                } catch (Throwable t) {
+                    log.warn("execution of {} ended abnormally: {}", run.id(), t.toString());
+                } finally {
+                    active.remove(run.id(), exec);
+                    slots.release();
+                }
+            });
+        } catch (RuntimeException | Error rejected) {
+            // pollOnce owns the permit until submit returns successfully.
+            active.remove(run.id(), exec);
+            throw rejected;
+        }
     }
 
     private void heartbeatLoop() {
