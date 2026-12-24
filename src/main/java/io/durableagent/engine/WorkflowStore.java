@@ -10,6 +10,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -143,6 +144,36 @@ public class WorkflowStore {
         if (n == 0) return new Heartbeat(false, false);
         Boolean cancel = jdbc.queryForObject("SELECT cancel_requested FROM workflow_run WHERE id = ?", Boolean.class, lease.runId());
         return new Heartbeat(true, Boolean.TRUE.equals(cancel));
+    }
+
+    static final int MAX_HEARTBEAT_BATCH = 64;
+
+    /** Renew only matching owner/version pairs and read cancellation flags before releasing row locks. */
+    public Map<Lease, Heartbeat> renew(List<Lease> leases, long ttl) {
+        if (leases.isEmpty()) return Map.of();
+        String owner = leases.getFirst().workerId();
+        if (leases.size() > MAX_HEARTBEAT_BATCH || leases.stream().anyMatch(l -> !owner.equals(l.workerId()))) {
+            throw new IllegalArgumentException("a heartbeat batch requires one owner and up to 64 leases");
+        }
+        String pairs = String.join(",", Collections.nCopies(leases.size(), "(?,?)"));
+        String where = " WHERE status='RUNNING' AND lease_owner=? AND (id,lease_version) IN (" + pairs + ")";
+        List<Object> args = new ArrayList<>();
+        args.add(owner);
+        for (Lease l : leases) { args.add(l.runId()); args.add(l.version()); }
+        return tx.execute(s -> {
+            List<Object> update = new ArrayList<>(args);
+            update.addFirst(clock.millis() + ttl);
+            jdbc.update("UPDATE workflow_run SET lease_expires_at=?" + where, update.toArray());
+            Map<String, Heartbeat> held = new LinkedHashMap<>();
+            jdbc.query("SELECT id,lease_version,cancel_requested FROM workflow_run" + where, rs -> {
+                held.put(rs.getString(1) + "#" + rs.getLong(2), new Heartbeat(true, rs.getBoolean(3)));
+            }, args.toArray());
+            Map<Lease, Heartbeat> result = new LinkedHashMap<>();
+            for (Lease l : leases) {
+                result.put(l, held.getOrDefault(l.runId() + "#" + l.version(), new Heartbeat(false, false)));
+            }
+            return result;
+        });
     }
 
     // ------------------------------------------------------------------------------------------------ history
