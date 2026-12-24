@@ -195,18 +195,38 @@ public class WorkflowWorker implements SmartLifecycle {
             } catch (InterruptedException e) {
                 return;
             }
-            for (WorkflowExecution exec : active.values()) {
-                if (exec.finishing) continue; // its final write is in progress; the row is about to leave RUNNING
-                try {
-                    WorkflowStore.Heartbeat hb = store.heartbeat(exec.lease(), cfg.leaseTtl().toMillis());
-                    if (!hb.ownsLease()) {
-                        exec.leaseLost = true;
+            heartbeatOnce();
+        }
+    }
+
+    void heartbeatOnce() {
+        List<WorkflowExecution> snapshot = active.values().stream()
+                .filter(exec -> !exec.finishing)
+                .sorted(java.util.Comparator.comparing(exec -> exec.lease().runId()))
+                .toList();
+        int size = WorkflowStore.MAX_HEARTBEAT_BATCH;
+        for (int i = 0; i < snapshot.size(); i += size) {
+            var chunk = snapshot.subList(i, Math.min(i + size, snapshot.size()));
+            Map<Lease, WorkflowStore.Heartbeat> renewed;
+            try {
+                renewed = store.renew(chunk.stream().map(WorkflowExecution::lease).toList(), cfg.leaseTtl().toMillis());
+            } catch (Exception e) {
+                // An unknown result is not evidence of a takeover. Try the other chunks this round.
+                log.warn("heartbeat batch of {} failed: {}", chunk.size(), e.toString());
+                continue;
+            }
+            for (WorkflowExecution exec : chunk) {
+                if (exec.finishing) continue;
+                WorkflowStore.Heartbeat hb = renewed.get(exec.lease());
+                if (!hb.ownsLease()) {
+                    exec.leaseLost = true;
+                    try {
                         store.audit(exec.lease().runId(), EventType.LEASE_LOST, workerId, null, workerId);
-                    } else if (hb.cancelRequested()) {
-                        exec.cancelRequested = true;
+                    } catch (Exception e) {
+                        log.warn("could not audit lease loss for {}", exec.lease().runId(), e);
                     }
-                } catch (Exception e) {
-                    log.warn("heartbeat for {} failed: {}", exec.lease().runId(), e.toString());
+                } else if (hb.cancelRequested()) {
+                    exec.cancelRequested = true;
                 }
             }
         }
