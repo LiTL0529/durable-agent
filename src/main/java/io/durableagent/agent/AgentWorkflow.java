@@ -1,6 +1,7 @@
 package io.durableagent.agent;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.durableagent.engine.ActivityFailedException;
 import io.durableagent.engine.ActivityFunction;
 import io.durableagent.engine.ActivityOutcome;
 import io.durableagent.engine.Json;
@@ -20,9 +21,8 @@ import java.util.Optional;
 /**
  * A tool-using agent loop on top of the durable runtime.
  * <p>
- * Every LLM call and every tool call is an activity, so after a crash the agent resumes at the exact step it was
- * on: finished LLM calls are not paid for twice, finished tool calls are not repeated, and a tool call that was in
- * flight is re-executed with the same idempotency key. Side-effecting tools pause the run until a human approves.
+ * Every LLM call and every tool call is an activity isolated by node-local bulkheads, with per-run token/time
+ * budgets and separate accounting for live attempts, confirmed tokens, unknown usage, and replay hits.
  */
 @Component
 public class AgentWorkflow implements Workflow<AgentInput, AgentResult> {
@@ -36,11 +36,13 @@ public class AgentWorkflow implements Workflow<AgentInput, AgentResult> {
 
     private final LlmClient llm;
     private final ToolRegistry tools;
+    private final AgentBulkhead bulkhead;
     private final Json json;
 
-    public AgentWorkflow(LlmClient llm, ToolRegistry tools, Json json) {
+    public AgentWorkflow(LlmClient llm, ToolRegistry tools, AgentBulkhead bulkhead, Json json) {
         this.llm = llm;
         this.tools = tools;
+        this.bulkhead = bulkhead;
         this.json = json;
     }
 
@@ -58,20 +60,74 @@ public class AgentWorkflow implements Workflow<AgentInput, AgentResult> {
     public AgentResult run(WorkflowContext ctx, AgentInput in) {
         int maxSteps = in.maxSteps() != null ? in.maxSteps() : 12;
         Duration approvalTimeout = Duration.ofSeconds(in.approvalTimeoutSeconds() != null ? in.approvalTimeoutSeconds() : 3600);
+        Integer maxTokens = in.maxTotalTokens();
+        // End-to-end wall-clock budget (includes approval waiting time). Already-dispatched external calls cannot be
+        // recalled, but no new LLM/tool call or retry is launched once deadlineAt is reached.
+        Long deadlineAt = in.maxDurationSeconds() != null
+                ? ctx.sideEffect("budget:start", Long.class, System::currentTimeMillis) + in.maxDurationSeconds() * 1000L
+                : null;
+
         String userMessage = in.task() + (in.notifyEmail() != null && !in.notifyEmail().isBlank()
                 ? "\nWhen done, email the report to " + in.notifyEmail() : "");
 
         List<ChatMessage> messages = new ArrayList<>(List.of(ChatMessage.system(SYSTEM_PROMPT), ChatMessage.user(userMessage)));
         List<ToolSpec> specs = tools.specs();
         int toolCalls = 0;
+        int llmCalls = 0;
+        long confirmedTokens = 0;
+        int unknownUsageCalls = 0;
+        int replayHits = 0;
+        long replayedTokensEstimate = 0;
 
         for (int step = 1; step <= maxSteps; step++) {
+            if (maxTokens != null && confirmedTokens >= maxTokens) {
+                ctx.log("stopped: token budget reached (" + confirmedTokens + "/" + maxTokens + ")");
+                return new AgentResult("Stopped after reaching the token budget (" + confirmedTokens + "/" + maxTokens + ")",
+                        step - 1, llmCalls, toolCalls, confirmedTokens, unknownUsageCalls, replayHits,
+                        replayedTokensEstimate, "token_budget_exceeded");
+            }
+            if (isDeadlineExceeded(ctx, "budget:llm:" + step, deadlineAt)) {
+                ctx.log("stopped: time budget reached before LLM step " + step);
+                return new AgentResult("Stopped after reaching the time budget (" + in.maxDurationSeconds() + "s)",
+                        step - 1, llmCalls, toolCalls, confirmedTokens, unknownUsageCalls, replayHits,
+                        replayedTokensEstimate, "time_budget_exceeded");
+            }
+
             List<ChatMessage> snapshot = List.copyOf(messages);
-            LlmResponse r = ctx.activity("llm", LlmResponse.class, LLM_RETRY, a -> llm.chat(snapshot, specs, a.idempotencyKey()));
+            boolean wasReplaying = ctx.isReplaying();
+            LlmResponse r;
+            try {
+                r = ctx.activity("llm", LlmResponse.class, LLM_RETRY, a ->
+                        bulkhead.executeLlm(deadlineAt, () -> llm.chat(snapshot, specs, a.idempotencyKey())));
+            } catch (ActivityFailedException e) {
+                if (e.getMessage() != null && e.getMessage().endsWith("NonRetryableException: time_budget_exceeded")) {
+                    ctx.log("stopped: time budget reached while acquiring LLM permit or retrying at step " + step);
+                    return new AgentResult("Stopped after reaching the time budget (" + in.maxDurationSeconds() + "s)",
+                            step - 1, llmCalls, toolCalls, confirmedTokens, unknownUsageCalls, replayHits,
+                            replayedTokensEstimate, "time_budget_exceeded");
+                }
+                throw e;
+            }
+            llmCalls++;
+            if (r.isUsageKnown()) {
+                confirmedTokens += r.totalTokens();
+            } else {
+                unknownUsageCalls++;
+            }
+            if (wasReplaying) {
+                replayHits++;
+                if (r.isUsageKnown()) replayedTokensEstimate += r.totalTokens();
+                bulkhead.recordReplayHit(r);
+            } else {
+                bulkhead.recordLiveUsage(r);
+            }
+
             messages.add(ChatMessage.assistant(r.content(), r.toolCalls()));
             if (!r.hasToolCalls()) {
-                ctx.log("final answer after " + step + " LLM calls");
-                return new AgentResult(r.content(), step, step, toolCalls);
+                ctx.log("final answer after " + step + " LLM calls (confirmedTokens=" + confirmedTokens
+                        + ", unknownUsage=" + unknownUsageCalls + ", replayHits=" + replayHits + ")");
+                return new AgentResult(r.content(), step, llmCalls, toolCalls, confirmedTokens, unknownUsageCalls,
+                        replayHits, replayedTokensEstimate, "completed");
             }
             ctx.log("step " + step + ": model requested " + r.toolCalls().stream().map(ToolCall::name).toList());
 
@@ -95,15 +151,32 @@ public class AgentWorkflow implements Workflow<AgentInput, AgentResult> {
                 }
             }
 
-            // 2. run the remaining tool calls concurrently, each as its own durable activity
+            // 2. re-check total time budget after approvals and before launching any new tool execution
             List<ToolCall> runnable = r.toolCalls().stream().filter(tc -> !notExecuted.containsKey(tc.id())).toList();
+            if (!runnable.isEmpty() && isDeadlineExceeded(ctx, "budget:tool:" + step, deadlineAt)) {
+                ctx.log("stopped: time budget reached before executing tool(s) at step " + step);
+                return new AgentResult("Stopped after reaching the time budget (" + in.maxDurationSeconds() + "s)",
+                        step, llmCalls, toolCalls, confirmedTokens, unknownUsageCalls, replayHits,
+                        replayedTokensEstimate, "time_budget_exceeded");
+            }
+
+            // 3. run the remaining tool calls concurrently under the dedicated tool bulkhead
             List<ActivityFunction<String>> calls = new ArrayList<>();
             for (ToolCall tc : runnable) {
                 Tool tool = tools.find(tc.name());
-                calls.add(a -> tool.execute(parseArgs(tc), new ToolContext(ctx.runId(), a.idempotencyKey(), a.attempt())));
+                calls.add(a -> bulkhead.executeTool(deadlineAt, () ->
+                        tool.execute(parseArgs(tc), new ToolContext(ctx.runId(), a.idempotencyKey(), a.attempt()))));
             }
             List<ActivityOutcome<String>> outcomes = calls.isEmpty() ? List.of() : ctx.parallel("tool:" + step, String.class, TOOL_RETRY, calls);
-            toolCalls += runnable.size();
+            long expired = outcomes.stream()
+                    .filter(o -> "NonRetryableException: time_budget_exceeded".equals(o.error())).count();
+            toolCalls += runnable.size() - (int) expired;
+            if (expired > 0) {
+                ctx.log("stopped: time budget reached while waiting for tool permit or retrying at step " + step);
+                return new AgentResult("Stopped after reaching the time budget (" + in.maxDurationSeconds() + "s)",
+                        step, llmCalls, toolCalls, confirmedTokens, unknownUsageCalls, replayHits,
+                        replayedTokensEstimate, "time_budget_exceeded");
+            }
 
             Map<String, String> results = new HashMap<>(notExecuted);
             for (int i = 0; i < runnable.size(); i++) {
@@ -115,7 +188,13 @@ public class AgentWorkflow implements Workflow<AgentInput, AgentResult> {
             }
         }
         ctx.log("stopped: step limit " + maxSteps + " reached");
-        return new AgentResult("Stopped after reaching the step limit (" + maxSteps + ")", maxSteps, maxSteps, toolCalls);
+        return new AgentResult("Stopped after reaching the step limit (" + maxSteps + ")", maxSteps, llmCalls, toolCalls,
+                confirmedTokens, unknownUsageCalls, replayHits, replayedTokensEstimate, "step_limit_reached");
+    }
+
+    private static boolean isDeadlineExceeded(WorkflowContext ctx, String marker, Long deadlineAt) {
+        if (deadlineAt == null) return false;
+        return Boolean.TRUE.equals(ctx.sideEffect(marker, Boolean.class, () -> System.currentTimeMillis() >= deadlineAt));
     }
 
     private JsonNode parseArgs(ToolCall tc) {
