@@ -175,6 +175,16 @@ public class WorkflowStore {
         });
     }
 
+    /** Release only if this exact owner still holds the lease and has not started the task. */
+    boolean releaseUnstarted(Lease lease) {
+        long now = clock.millis();
+        return jdbc.update("""
+                UPDATE workflow_run SET status = 'RUNNABLE', lease_owner = NULL, lease_expires_at = NULL,
+                                        queued_at = ?, updated_at = ?
+                 WHERE id = ? AND status = 'RUNNING' AND lease_owner = ? AND lease_version = ?""",
+                now, now, lease.runId(), lease.workerId(), lease.version()) == 1;
+    }
+
     // ------------------------------------------------------------------------------------------------ transitions
 
     /**
